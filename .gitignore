@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.pyc
+
+# Local Config & Session
+session_cookies.json
+
+# Debug Output
+debug_*.html
+debug_*.txt
+
+# Helper/Diagnostic Scripts
+check_creds.py
+inspect_cart.py
+reproduce_login.py
