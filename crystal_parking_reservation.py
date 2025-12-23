@@ -13,22 +13,34 @@ Crystal Mountain Parking Reservation Script
 
 This script automates checking for and reserving parking spots at Crystal Mountain Resort.
 
-Usage Examples:
-    # 1. Standard usage with direct credentials (Recommended)
-    python3 crystal_parking_reservation.py --username "myuser" --password "mypass" --vehicle-id 1234 --loop
+Usage Modes:
+    1. Monitor Mode (--loop): 
+       Continuously checks for availability. Does NOT add to cart or checkout. 
+       Does NOT require authentication (though recommended to verify session).
+       
+       python3 crystal_parking_reservation.py --loop
 
-    # 2. Date Selection Examples:
+    2. Add-to-Cart Mode (--loop-until-found):
+       Loops until a spot is found, then ADDS TO CART and STOPS. 
+       REQUIRES authentication (credentials or session cookie).
+       
+       python3 crystal_parking_reservation.py --username "me" --password "pw" --vehicle-id 123 --loop --loop-until-found
+
+    3. Auto-Checkout Mode (--auto-checkout):
+       Loops, adds to cart, and attempts to CHECKOUT (zero-dollar cars only).
+       REQUIRES authentication and --vehicle-id.
+       
+       python3 crystal_parking_reservation.py --op-item "crystal" --vehicle-id 123 --loop --loop-until-found --auto-checkout
+
+Date Selection Examples:
     # A. Single specific date
-    python3 crystal_parking_reservation.py --username "myuser" --password "mypass" --date 2025-12-24 --loop
+    python3 crystal_parking_reservation.py --date 2025-12-24 --loop
 
     # B. List of specific dates (comma-separated)
-    python3 crystal_parking_reservation.py --username "myuser" --password "mypass" --date 2025-12-24,2025-12-26 --loop
+    python3 crystal_parking_reservation.py --date 2025-12-24,2025-12-26 --loop
 
     # C. Range of dates (hyphen-separated)
-    python3 crystal_parking_reservation.py --username "myuser" --password "mypass" --date 2025-12-24-2025-12-28 --loop
-
-    # 3. Use 1Password CLI for credentials (secure)
-    python3 crystal_parking_reservation.py --op-item "crystal parking" --vehicle-id 1234 --loop
+    python3 crystal_parking_reservation.py --date 2025-12-24-2025-12-28 --loop
 
 How to find your Vehicle ID:
     1. Login to https://parking.crystalmountainresort.com/
@@ -49,6 +61,7 @@ CART_URL = f"{BASE_URL}/cart/"
 # ANSI Colors
 GREEN = '\033[92m'
 RED = '\033[91m'
+YELLOW = '\033[93m'
 RESET = '\033[0m'
 
 def get_credentials_from_op(item_name):
@@ -257,37 +270,38 @@ def checkout(session, vehicle_id, debug=False):
 
 def main():
     epilog_text = """
-Examples:
-  # Run with direct credentials:
-  python3 crystal_parking_reservation.py --username "myuser" --password "mypass" --vehicle-id 1234 --loop
+Usage Modes:
+    1. Monitor Mode (--loop): 
+       Continuously checks for availability. Does NOT add to cart or checkout. 
+       Does NOT require authentication.
+       
+       python3 crystal_parking_reservation.py --loop
 
-  # Date Examples:
-  # Single Date:
-  python3 crystal_parking_reservation.py --username "myuser" --password "mypass" --date 2025-12-24 --loop
-  
-  # List of Dates:
-  python3 crystal_parking_reservation.py --username "myuser" --password "mypass" --date 2025-12-24,2025-12-26 --loop
+    2. Add-to-Cart Mode (--loop-until-found):
+       Loops until a spot is found, then ADDS TO CART and STOPS. 
+       REQUIRES authentication.
+       
+       python3 crystal_parking_reservation.py --username "me" --password "pw" --vehicle-id 123 --loop --loop-until-found
 
-  # Date Range:
-  python3 crystal_parking_reservation.py --username "myuser" --password "mypass" --date 2025-12-24-2025-12-28 --loop
+    3. Auto-Checkout Mode (--auto-checkout):
+       Loops, adds to cart, and attempts to CHECKOUT.
+       REQUIRES authentication and --vehicle-id.
+       
+       python3 crystal_parking_reservation.py --op-item "crystal" --vehicle-id 123 --loop --loop-until-found --auto-checkout
 
-  # Run continuously with 1Password credentials:
-  python3 crystal_parking_reservation.py --op-item "crystal parking" --vehicle-id 1234 --loop
+Date Selection Examples:
+    # A. Single specific date
+    python3 crystal_parking_reservation.py --date 2025-12-24 --loop
+
+    # B. List of specific dates (comma-separated)
+    python3 crystal_parking_reservation.py --date 2025-12-24,2025-12-26 --loop
+
+    # C. Range of dates (hyphen-separated)
+    python3 crystal_parking_reservation.py --date 2025-12-24-2025-12-28 --loop
 """
     parser = argparse.ArgumentParser(
         description="Crystal Mountain Parking Reserver",
-        epilog=epilog_text + """
-  
-  # NEW MODES:
-  # 1. Monitor Mode (Default loop): Polls and prints availability, keeps running.
-  python3 crystal_parking_reservation.py ... --loop
-
-  # 2. Secure Mode: Stops once a spot is found and added to cart.
-  python3 crystal_parking_reservation.py ... --loop --loop-until-found
-
-  # 3. Auto-Checkout (Experimental): Attempts to checkout (Free reservations only).
-  python3 crystal_parking_reservation.py ... --loop --loop-until-found --auto-checkout
-""",
+        epilog=epilog_text,
         formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("--date", help="Date specific (YYYY-MM-DD), list (YYYY-MM-DD,YYYY-MM-DD), or range (YYYY-MM-DD-YYYY-MM-DD). Must be within next 7 days.")
@@ -303,16 +317,6 @@ Examples:
 
     args = parser.parse_args()
 
-    # ... (Date parsing - omitted for brevity, logic remains same) ...
-    # Re-inserting the date parsing block or assuming it's unchanged?
-    # I need to preserve the date parsing because replace_file_content replaces the whole block.
-    # To be safe, I will target the ARGPARSE block specifically, then the LOOP block.
-    # This call is too big if I replace everything. Let me split it.
-    
-    # Wait, the instruction says "Update arguments". I'll use a targeted replace for the parser part.
-    # And another for the loop.
-
-    # Let's cancel this big block and do two smaller ones.
     pass
 
     # --- Date Parsing & Validation ---
@@ -401,26 +405,33 @@ Examples:
     })
 
     # --- Authentication ---
-    # Try to login normally first. Use cookie file only as backup? 
-    # Actually, let's try login first. If it works, great. 
-    # If not, try file.
+    strict_mode = args.loop_until_found or args.auto_checkout
     
+    username, password = None, None
     if args.op_item:
         username, password = get_credentials_from_op(args.op_item)
     elif args.username and args.password:
         username = args.username
         password = args.password
-    else:
-        print("Error: Must provide credentials via --op-item or --username/--password")
-        sys.exit(1)
+    elif strict_mode:
+        # Only strict mode REQUIRES credentials upfront, 
+        # but we also allow fallback to cookies below, so don't exit yet.
+        pass
 
-    if not login(session, username, password):
-        print(f"{RED}Login failed. Checking for saved session cookies...{RESET}")
+    session_valid = False
+    
+    # 1. Try Login if creds provided
+    if username and password:
+        if login(session, username, password):
+            session_valid = True
+    
+    # 2. If not logged in, try loading cookies
+    if not session_valid:
+        if username and password:
+            print(f"{RED}Login failed. Checking for saved session cookies...{RESET}")
         
         cookie_file = "session_cookies.json"
-        valid_session_found = False
         
-        # 1. Try loading from file
         if os.path.exists(cookie_file):
             print(f"Loading session cookies from {cookie_file}...")
             try:
@@ -434,21 +445,26 @@ Examples:
                 verify = session.get(f"{BASE_URL}/my-vehicles/")
                 if "Click Here to Sign In" not in verify.text and "My Vehicles" in verify.text:
                      print(f"{GREEN}Session verified from file!{RESET}")
-                     valid_session_found = True
+                     session_valid = True
                 else:
                      print(f"{RED}Saved session cookie is expired/invalid.{RESET}")
             except Exception as e:
                 print(f"Error loading cookies: {e}")
 
-        # 2. If file missing or invalid, prompt user
-        if not valid_session_found:
-            print(f"{RED}No session_cookies.json found.{RESET}")
+    # 3. If still not valid and strict mode is on, force user intervention
+    if not session_valid:
+        if strict_mode:
+            print(f"{RED}Authentication required for --loop-until-found / --auto-checkout.{RESET}")
+            print(f"{RED}No valid session found.{RESET}")
             print(f"{GREEN}To continue, please paste your 'PHPSESSID' cookie value from your browser.{RESET}")
             print("1. Login to https://parking.crystalmountainresort.com/ in Chrome/Edge/Firefox.")
             print("2. Press F12 -> Application/Storage -> Cookies.")
             print("3. Copy the value of 'PHPSESSID'.")
             
-            manual_sess_id = input("Paste PHPSESSID here: ").strip()
+            try:
+                manual_sess_id = input("Paste PHPSESSID here: ").strip()
+            except KeyboardInterrupt:
+                sys.exit(0)
             
             if manual_sess_id:
                 session.cookies.set("PHPSESSID", manual_sess_id)
@@ -456,6 +472,7 @@ Examples:
                 verify = session.get(f"{BASE_URL}/my-vehicles/")
                 if "Click Here to Sign In" not in verify.text and "My Vehicles" in verify.text:
                      print("Session verified!")
+                     session_valid = True
                      # Offer to save
                      save = input("Save this session to session_cookies.json for next time? (y/n): ").lower()
                      if save == 'y':
@@ -468,6 +485,10 @@ Examples:
             else:
                 print("No input provided. Exiting.")
                 sys.exit(1)
+        else:
+            # Monitor mode - Just warn
+            print(f"{YELLOW}Running in Monitor Mode without authentication.{RESET}")
+            print(f"{YELLOW}You will NOT be able to checkout automatically.{RESET}")
 
     while True:
         print(f"Checking availability for {start_date} to {end_date} at {datetime.now().strftime('%H:%M:%S')}...")
