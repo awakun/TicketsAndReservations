@@ -82,6 +82,17 @@ python3 crystal_parking_browser.py --username "user" --password "pass" --loop
 ```
 
 ## Installation
+
+### With mise (recommended)
+The repo's `mise.toml` pins Python and creates a virtual environment in `.venv` that activates automatically when you `cd` into the repo.
+```bash
+mise trust
+mise install
+uv pip install requests
+python3 crystal_parking_reservation.py --loop
+```
+
+### Without mise
 1. Install Python 3.
 2. Install dependencies:
    ```bash

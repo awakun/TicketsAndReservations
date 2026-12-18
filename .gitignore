@@ -13,3 +13,6 @@ debug_*.txt
 check_creds.py
 inspect_cart.py
 reproduce_login.py
+
+# mise-managed virtual environment
+.venv/

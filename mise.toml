@@ -1,0 +1,8 @@
+# mise config: pins Python and auto-creates/activates a project venv in .venv.
+# First time: `mise trust`, then `uv pip install requests` (or `pip install requests`).
+[tools]
+python = "3.15"
+uv = "latest"
+
+[env]
+_.python.venv = { path = ".venv", create = true }
