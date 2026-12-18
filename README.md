@@ -48,6 +48,26 @@ python3 crystal_parking_reservation.py --op-item "crystal" --vehicle-id 1234 --l
 - **Multiple Dates**: `python3 crystal_parking_reservation.py --date 2025-12-24,2025-12-25 --loop`
 - **Range**: `python3 crystal_parking_reservation.py --date 2025-12-24-2025-12-30 --loop`
 
+A date past today+7 gets a warning rather than an error, since the furthest-out day is often the one that was just released.
+
+#### Sound Alerts
+When a spot opens up, the script shows a desktop notification, plays a sound and speaks the date. It does the same (with different sounds) when checkout completes or when a spot is in your cart and you need to finish checkout. Alerts are on by default and run in the background, so add-to-cart doesn't wait for them.
+
+- **Disable**: `--no-sound`
+- **Test on your machine**: `python3 crystal_parking_reservation.py --test-sound`
+
+| Platform | Notification | Sound | Speech |
+|---|---|---|---|
+| macOS | `osascript` (built in) | `afplay` (built in) | `say` (built in) |
+| Windows | Not supported | `winsound` (built in) | PowerShell `System.Speech` (built in) |
+| Linux | `notify-send` (`libnotify-bin`) | `paplay` or `pw-play` with freedesktop sounds (`sound-theme-freedesktop`) | `spd-say` (`speech-dispatcher`) or `espeak` |
+
+Anything that's missing is skipped, and sound falls back to the terminal bell.
+
+#### Troubleshooting
+- **`Blocked by the parking site: This request did not come from the parking website...`** (exit code 2): the site tightened its anti-automation checks again. Book manually at https://parking.crystalmountainresort.com/ and open an issue.
+- **`/login/` returns "Access not allowed from this network"**: the site blocks some networks (corporate VPNs, for example). Run it from a home connection.
+
 ---
 
 ### 2. `crystal_parking_browser.py` (Experimental)

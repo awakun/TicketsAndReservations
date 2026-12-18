@@ -6,6 +6,8 @@ import subprocess
 import sys
 import re
 import os
+import shutil
+import threading
 from datetime import datetime, timedelta
 
 """
@@ -63,6 +65,121 @@ GREEN = '\033[92m'
 RED = '\033[91m'
 YELLOW = '\033[93m'
 RESET = '\033[0m'
+
+# Alert configuration per kind of alert: notification title, how many times to
+# play the sound, and the native sound name on each platform.
+#   darwin: /System/Library/Sounds/<name>.aiff
+#   linux:  /usr/share/sounds/freedesktop/stereo/<name>.oga
+#   win32:  Windows sound alias for winsound.PlaySound
+ALERTS = {
+    'found':   {'title': 'Crystal Mountain parking found!', 'repeat': 5,
+                'darwin': 'Hero', 'linux': 'complete', 'win32': 'SystemExclamation'},
+    'success': {'title': 'Reservation complete!', 'repeat': 3,
+                'darwin': 'Funk', 'linux': 'complete', 'win32': 'SystemAsterisk'},
+    'action':  {'title': 'Finish checkout manually!', 'repeat': 3,
+                'darwin': 'Sosumi', 'linux': 'dialog-warning', 'win32': 'SystemHand'},
+}
+
+def _platform():
+    """Return 'darwin', 'linux', 'win32', or whatever else sys.platform says."""
+    return 'linux' if sys.platform.startswith('linux') else sys.platform
+
+def _run_quiet(cmd, env=None):
+    """Run a helper command, hiding its output. Returns True if it succeeded."""
+    try:
+        result = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                env=env, timeout=30, check=False)
+        return result.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+def play_sound(kind):
+    """Play the native sound for this alert kind once. Falls back to the terminal bell."""
+    platform = _platform()
+    name = ALERTS[kind].get(platform)
+    played = False
+
+    if platform == 'darwin':
+        played = _run_quiet(['afplay', f'/System/Library/Sounds/{name}.aiff'])
+    elif platform == 'win32':
+        try:
+            import winsound
+            winsound.PlaySound(name, winsound.SND_ALIAS)
+            played = True
+        except Exception:
+            played = False
+    elif platform == 'linux':
+        path = f'/usr/share/sounds/freedesktop/stereo/{name}.oga'
+        for player in ('paplay', 'pw-play'):
+            if os.path.exists(path) and shutil.which(player):
+                played = _run_quiet([player, path])
+                break
+
+    if not played:
+        print('\a', end='', flush=True)
+
+def speak(text):
+    """Speak text aloud with the platform's text-to-speech, if available."""
+    platform = _platform()
+    if platform == 'darwin':
+        _run_quiet(['say', text])
+    elif platform == 'win32':
+        # Pass the text through an environment variable so quotes can't break the command.
+        script = ("Add-Type -AssemblyName System.Speech; "
+                  "(New-Object System.Speech.Synthesis.SpeechSynthesizer).Speak($env:CM_SPEAK_TEXT)")
+        _run_quiet(['powershell', '-NoProfile', '-Command', script],
+                   env={**os.environ, 'CM_SPEAK_TEXT': text})
+    elif platform == 'linux':
+        if shutil.which('spd-say'):
+            _run_quiet(['spd-say', '--wait', text])
+        elif shutil.which('espeak'):
+            _run_quiet(['espeak', text])
+
+def desktop_notify(title, message):
+    """Show a desktop notification (macOS and Linux; Windows gets sound and speech only)."""
+    platform = _platform()
+    if platform == 'darwin':
+        # Title and message go in as argv, not pasted into the AppleScript source.
+        _run_quiet(['osascript',
+                    '-e', 'on run argv',
+                    '-e', 'display notification (item 2 of argv) with title (item 1 of argv)',
+                    '-e', 'end run',
+                    title, message])
+    elif platform == 'linux' and shutil.which('notify-send'):
+        _run_quiet(['notify-send', '--urgency=critical', title, message])
+
+def _alert_sequence(kind, message):
+    """Notification, repeated sound, then spoken message."""
+    desktop_notify(ALERTS[kind]['title'], message)
+    for i in range(ALERTS[kind]['repeat']):
+        play_sound(kind)
+        if i < ALERTS[kind]['repeat'] - 1:
+            time.sleep(0.3)
+    speak(message)
+
+def alert(kind, message, sound_enabled, wait=False):
+    """Print a banner, then fire desktop/sound/speech alerts.
+
+    Alerts run in a background (non-daemon) thread so a found spot goes to the
+    cart immediately instead of waiting for the sounds to finish. The script
+    still waits for the thread before exiting.
+    """
+    color = YELLOW if kind == 'action' else GREEN
+    print(f"\n{'=' * 60}\n{color}{ALERTS[kind]['title'].upper()}  {message}{RESET}\n{'=' * 60}\n")
+    if not sound_enabled:
+        return
+    worker = threading.Thread(target=_alert_sequence, args=(kind, message))
+    worker.start()
+    if wait:
+        worker.join()
+
+def test_sound():
+    """Play every alert kind once so the user can confirm sound works on this machine."""
+    print(f"Testing alerts on platform '{_platform()}'...")
+    alert('found', "Parking found! Spot available for 2026-01-15", True, wait=True)
+    alert('success', "Checkout complete! Parking reserved for 2026-01-15", True, wait=True)
+    alert('action', "Action needed! Complete checkout manually!", True, wait=True)
+    print("Sound test complete. If you heard nothing but beeps, see the README for optional Linux packages.")
 
 def get_credentials_from_op(item_name):
     """Retrieve username and password from 1Password CLI."""
@@ -142,11 +259,34 @@ def check_availability(session, start_date, end_date, target_dates=None):
         'end': end_date
     }
     
+    # Since the 2026 site update, /events/ only answers requests that look like
+    # the calendar page's own AJAX call. Without these it returns 403 "blocked".
+    headers = {
+        'Referer': BASE_URL + '/',
+        'X-Requested-With': 'XMLHttpRequest',
+        'Accept': 'application/json, text/javascript, */*; q=0.01',
+    }
+
     try:
-        response = session.get(EVENTS_URL, params=params)
+        response = session.get(EVENTS_URL, params=params, headers=headers)
+
+        # Stop with a clear message instead of looping on silent 403s.
+        if response.status_code == 403:
+            try:
+                body = response.json()
+            except ValueError:
+                body = {}
+            if body.get('status') == 'blocked':
+                print(f"{RED}Blocked by the parking site: {body.get('msg', '')}{RESET}")
+                print(f"{RED}Automated checks are being refused. Book manually at {BASE_URL}{RESET}")
+                sys.exit(2)
+
         response.raise_for_status()
         events = response.json()
-        
+
+        if not events:
+            print(f"{YELLOW}No parking dates returned for {start_date} to {end_date} (not yet released?).{RESET}")
+
         for event in events:
             # event['start'] is like "2025-12-23T00:00:00-08:00"
             event_date = event['start'][:10]
@@ -158,7 +298,7 @@ def check_availability(session, start_date, end_date, target_dates=None):
             if event['id']: # Ensure valid event
                 if event.get('className') == 'fc-available':
                     print(f"{GREEN}FOUND AVAILABILITY for {event_date}: {event['title']}{RESET}")
-                    return event['id'], event_date
+                    return event['id'], event_date, event.get('title', 'Parking')
                 else:
                     # Optional: Verify if we want to print every single unavailable date in the range
                     # It might be spammy for a whole week. Let's just print it.
@@ -166,9 +306,9 @@ def check_availability(session, start_date, end_date, target_dates=None):
     
     except Exception as e:
         print(f"Error fetching events: {e}")
-        return None, None
+        return None, None, None
 
-    return None, None
+    return None, None, None
 
 def add_to_cart(session, event_id):
     """Add the event to the cart."""
@@ -298,6 +438,10 @@ Date Selection Examples:
 
     # C. Range of dates (hyphen-separated)
     python3 crystal_parking_reservation.py --date 2025-12-24-2025-12-28 --loop
+
+Sound Alerts (macOS, Windows, Linux):
+    --sound / --no-sound    Desktop notification, sound and speech when a spot opens (default: on)
+    --test-sound            Play every alert once and exit
 """
     parser = argparse.ArgumentParser(
         description="Crystal Mountain Parking Reserver",
@@ -314,10 +458,17 @@ Date Selection Examples:
     parser.add_argument("--auto-checkout", action="store_true", help="[EXPERIMENTAL] Attempt to auto-checkout (Free spots only)")
     parser.add_argument("--interval", type=int, default=60, help="Seconds between checks (Default: 60)")
     parser.add_argument("--debug", action="store_true", help="Save debug HTML/Responses to file on failure")
+    parser.add_argument("--sound", action=argparse.BooleanOptionalAction, default=True,
+                        help="Desktop notification, sound and speech alerts (default: on; disable with --no-sound)")
+    parser.add_argument("--test-sound", action="store_true", help="Play every alert once and exit")
 
     args = parser.parse_args()
 
-    pass
+    if args.test_sound:
+        test_sound()
+        sys.exit(0)
+
+    print(f"Sound alerts: {'ON' if args.sound else 'OFF'} (platform: {_platform()})")
 
     # --- Date Parsing & Validation ---
     target_dates = set()
@@ -354,8 +505,10 @@ Date Selection Examples:
             for d_str in parsed_dates:
                 d_obj = datetime.strptime(d_str, "%Y-%m-%d").date()
                 if d_obj > max_allowed_date:
-                    print(f"{RED}Error: Date {d_str} is beyond the allowed 7-day window (Max: {max_allowed_date}){RESET}")
-                    sys.exit(1)
+                    # The site's booking window edge moves (the default range below already
+                    # reaches today+8), so warn and keep polling instead of refusing the date.
+                    print(f"{YELLOW}Warning: {d_str} is past today+7 ({max_allowed_date}). "
+                          f"It may not be released yet; checking anyway.{RESET}")
                 if d_obj < today:
                      print(f"{RED}Error: Date {d_str} is in the past.{RESET}")
                      sys.exit(1)
@@ -490,12 +643,15 @@ Date Selection Examples:
             print(f"{YELLOW}Running in Monitor Mode without authentication.{RESET}")
             print(f"{YELLOW}You will NOT be able to checkout automatically.{RESET}")
 
+    check_count = 0
     while True:
-        print(f"Checking availability for {start_date} to {end_date} at {datetime.now().strftime('%H:%M:%S')}...")
-        event_id, found_date = check_availability(session, start_date, end_date, target_dates)
+        check_count += 1
+        print(f"\n[Check #{check_count}] Checking availability for {start_date} to {end_date} at {datetime.now().strftime('%H:%M:%S')}...")
+        event_id, found_date, event_title = check_availability(session, start_date, end_date, target_dates)
         
         if event_id:
             print(f"{GREEN}Availability Found!{RESET}")
+            alert('found', f"Parking found! Spot available for {found_date} ({event_title})", args.sound)
             
             # Action Logic
             if args.loop_until_found or args.auto_checkout:
@@ -504,19 +660,17 @@ Date Selection Examples:
                     print("\n!!! ITEM ADDED TO CART !!!")
                     print(f"Secured spot for date: {found_date}")
                     
-                    if args.auto_checkout:
-                        if args.vehicle_id:
-                             checkout_success = checkout(session, args.vehicle_id, args.debug)
-                             if checkout_success:
-                                 print(f"{GREEN}FULL RESERVATION COMPLETE!{RESET}")
-                                 break # Stop on success
-                             else:
-                                 print(f"{RED}Auto-checkout failed. Finish manually at {CART_URL}{RESET}")
-                                 # Do we stop here? User said "monitor... report".
-                                 # If we tried to secure and failed checkout, we probably still secured the item.
-                                 # We should probably break if loop-until-found is designated.
-                        else:
-                            print(f"{RED}Cannot auto-checkout without --vehicle-id.{RESET}")
+                    if args.auto_checkout and args.vehicle_id:
+                        if checkout(session, args.vehicle_id, args.debug):
+                            print(f"{GREEN}FULL RESERVATION COMPLETE!{RESET}")
+                            alert('success', f"Checkout complete! Parking reserved for {found_date}", args.sound)
+                            break # Stop on success
+                        print(f"{RED}Auto-checkout failed. Finish manually at {CART_URL}{RESET}")
+                    elif args.auto_checkout:
+                        print(f"{RED}Cannot auto-checkout without --vehicle-id.{RESET}")
+
+                    # The spot is in the cart but not checked out: the user has ~10 minutes.
+                    alert('action', f"Parking for {found_date} is in your cart. Complete checkout at {CART_URL}", args.sound)
                     
                     # If we just wanted to secure it (loop-until-found), breaks here
                     if args.loop_until_found:
@@ -527,9 +681,6 @@ Date Selection Examples:
                  print(f"Monitor Mode: Spot found but not taking action. Use --loop-until-found to secure it.")
 
         if not args.loop:
-            # If --loop is NOT provided, we usually run once.
-            # But the user said "poll logic... report back without it".
-            # If they run WITHOUT --loop, it should probably run once.
             break
             
         time.sleep(args.interval)
