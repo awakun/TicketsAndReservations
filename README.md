@@ -1,6 +1,6 @@
 # Crystal Mountain Parking Reservation Tools
 
-This repository contains tools to automate the process of finding and reserving parking spots at Crystal Mountain Resort.
+This repository contains tools to automate the process of finding and reserving parking spots at Crystal Mountain Resort: a Python script that works over plain HTTP, and a Tampermonkey userscript that runs in your browser.
 
 ## Scripts
 
@@ -71,19 +71,44 @@ Anything that's missing is skipped, and sound falls back to the terminal bell.
 ---
 
 ### 2. `crystal_parking.user.js` (Tampermonkey, experimental)
-A userscript that runs entirely in your own logged-in browser. It watches for a spot on your dates, adds it to your cart through the site's own calendar buttons (your browser solves the site's CAPTCHA as normal), selects your vehicle on the cart page and, for $0.00 carts, checks out. The checkout identifies itself as automated (`X-CM-Automation: 1`), so the site may refuse it; if it does, or the cart isn't free, the script highlights **Checkout** and alerts you to click it. Paid spots always go to you.
+A userscript that runs entirely in your own logged-in browser, so there's no login to hand over and nothing to install beyond a browser extension. It saves you from refreshing the calendar all day:
+
+- **Watches** your dates by calling the same availability feed the calendar uses, every 30 seconds. The page itself doesn't refresh while it waits.
+- **Adds to cart** when a spot opens. It reloads the calendar once and clicks the day and the spot through the site's own buttons, so your browser solves the site's CAPTCHA as normal.
+- **Checks out $0.00 carts** with the vehicle you picked. The checkout identifies itself as automated (`X-CM-Automation: 1`), so the site may refuse it. If it does, or the cart isn't free, the script highlights **Checkout** and alerts you to click it. Paid spots always go to you.
+
+#### Prerequisites
+1. A desktop browser: Firefox, Chrome, Edge or Safari.
+2. The Tampermonkey extension:
+   - **Firefox**: https://addons.mozilla.org/firefox/addon/tampermonkey/
+   - **Chrome / Edge**: https://www.tampermonkey.net/ (pick your browser). On Chrome 138 and later, also open `chrome://extensions`, click **Details** on Tampermonkey and turn on **Allow User Scripts**. Older Chrome versions need **Developer mode** turned on (top right of `chrome://extensions`) instead.
+   - **Safari**: Tampermonkey from the Mac App Store.
+3. An account at https://parking.crystalmountainresort.com/ with at least one vehicle under **My Vehicles**.
 
 #### Install
-1. Install the [Tampermonkey](https://www.tampermonkey.net/) extension.
-2. Tampermonkey dashboard → **Utilities** → **Import from file** (or **Create a new script** and paste) → `crystal_parking.user.js`.
+- **From GitHub (easiest)**: open https://raw.githubusercontent.com/awakun/TicketsAndReservations/main/crystal_parking.user.js. Tampermonkey recognizes the `.user.js` file and shows an install page. Click **Install**.
+- **From a local copy**: Tampermonkey dashboard → **Utilities** → **Import from file** → `crystal_parking.user.js`. Or **Create a new script**, paste the file's contents and save.
+
+To update, repeat either step and click **Update**. The version number is in the script's `@version` line.
 
 #### Use
-1. Log in at https://parking.crystalmountainresort.com/ and stay on the calendar page.
-2. In the **Parking helper** panel (bottom right), pick a date and click **Add** (repeat for more dates), or type them as `2026-12-19,2026-12-20`. Pick your **Vehicle**. Leave **Check out $0.00 spots for me** on to auto-checkout, then click **Arm**. Allow notifications when asked.
-3. Leave the tab open. When a spot opens, it beeps, adds the spot to your cart, selects your vehicle and checks out.
+1. Log in at https://parking.crystalmountainresort.com/ and stay on the calendar page (Buy Parking).
+2. In the **Parking helper** panel (bottom right):
+   - Pick a date and click **Add**. Repeat for more dates, or type them as `2026-12-19,2026-12-20`.
+   - Pick your **Vehicle**. The list loads from your account.
+   - Leave **Check out $0.00 spots for me** on to auto-checkout, or turn it off to finish checkout yourself.
+   - Click **Arm**, and allow notifications when the browser asks.
+3. Leave the tab open. The panel's status line shows the last check time. When a spot opens, it beeps, shows a notification, adds the spot to your cart and checks out.
 4. If it alerts you instead, click **Checkout** yourself. Cart holds expire after about 10 minutes.
 
-It checks every 30 seconds (`POLL_SECONDS`). The **Vehicle** list in the panel loads from your account (log in first); pick the one you're driving. If the spot goes out of stock before checkout, the script goes back to watching.
+After a successful add to cart the script disarms itself, so it won't book twice. Click **Arm** again to watch for more dates.
+
+#### Troubleshooting
+- **Vehicle list says "Log in to load your vehicles"**: you're signed out. Log in and reload the page.
+- **"went out of stock before checkout"**: someone else got the spot, or the cart hold lapsed. The script goes back to watching.
+- **The status line stops updating**: the tab was closed or the computer slept. Reopen the calendar page; the panel remembers your dates and armed state.
+- **You get signed out overnight**: the availability checks don't need a login, so the panel keeps looking healthy. Check that you're still signed in before relying on it.
+- **Changing the check interval**: edit `POLL_SECONDS` near the top of the script. Please don't go below 30.
 
 ### 3. `crystal_parking_browser.py` (Experimental)
 A browser-based automation tool using Playwright. 
