@@ -8,6 +8,8 @@ import re
 import os
 import shutil
 import threading
+import configparser
+import webbrowser
 from datetime import datetime, timedelta
 
 """
@@ -26,13 +28,16 @@ Usage Modes:
        Loops until a spot is found, then ADDS TO CART and STOPS. 
        REQUIRES authentication (credentials or session cookie).
        
-       python3 crystal_parking_reservation.py --username "me" --password "pw" --vehicle-id 123 --loop --loop-until-found
+       python3 crystal_parking_reservation.py --op-item "crystal parking" --loop --loop-until-found
 
     3. Auto-Checkout Mode (--auto-checkout):
-       Loops, adds to cart, and attempts to CHECKOUT (zero-dollar cars only).
-       REQUIRES authentication and --vehicle-id.
-       
-       python3 crystal_parking_reservation.py --op-item "crystal" --vehicle-id 123 --loop --loop-until-found --auto-checkout
+       Adds to cart, then checks out automatically ONLY for free ($0.00) spots.
+       Payment guard: if the calendar price is paid, or the cart total is not
+       exactly $0.00 (or can't be read), it ALWAYS stops and opens /cart/ in your
+       browser. The script has no payment code. It identifies itself to the site
+       as automated (X-CM-Automation: 0)
+
+       python3 crystal_parking_reservation.py --op-item "crystal parking" --loop --auto-checkout
 
 Date Selection Examples:
     # A. Single specific date
@@ -182,71 +187,91 @@ def test_sound():
     print("Sound test complete. If you heard nothing but beeps, see the README for optional Linux packages.")
 
 def get_credentials_from_op(item_name):
-    """Retrieve username and password from 1Password CLI."""
+    """Retrieve username and password from the 1Password CLI.
+
+    One op call for both fields, so 1Password asks for approval once.
+    op 2.x returns a placeholder for concealed fields unless --reveal is passed.
+    """
     try:
-        # Get username
-        username = subprocess.check_output(
-            ["op", "item", "get", item_name, "--fields", "username"], text=True
-        ).strip()
-        # Get password
-        password = subprocess.check_output(
-            ["op", "item", "get", item_name, "--fields", "password"], text=True
-        ).strip()
-        return username, password
-    except subprocess.CalledProcessError as e:
-        print(f"Error retrieving credentials from 1Password: {e}")
+        output = subprocess.check_output(
+            ["op", "item", "get", item_name, "--fields", "username,password", "--reveal", "--format", "json"],
+            text=True)
+        fields = {field.get('id'): field.get('value') for field in json.loads(output)}
+        username, password = fields.get('username'), fields.get('password')
+    except (subprocess.CalledProcessError, FileNotFoundError, ValueError, AttributeError) as e:
+        print(f"{RED}Error retrieving credentials from 1Password: {e}{RESET}")
+        print(f"{RED}If you dismissed the 1Password approval prompt, just run the script again.{RESET}")
         sys.exit(1)
+    if not username or not password:
+        print(f"{RED}1Password item '{item_name}' is missing a username or password field.{RESET}")
+        sys.exit(1)
+    return username, password
+
+def resolve_credentials(args):
+    """Pick credentials from the first source that's set. Returns (username, password) or (None, None).
+
+    1. --op-item                         (1Password item name)
+    2. --username and --password
+    3. CRYSTAL_OP_ITEM                   (1Password item name from the environment)
+    4. CRYSTAL_USERNAME and CRYSTAL_PASSWORD
+    """
+    if args.op_item:
+        print(f"Using credentials from 1Password item '{args.op_item}' (--op-item).")
+        return get_credentials_from_op(args.op_item)
+    if args.username and args.password:
+        print("Using credentials from --username/--password.")
+        return args.username, args.password
+
+    env_item = os.environ.get('CRYSTAL_OP_ITEM')
+    if env_item:
+        print(f"Using credentials from 1Password item '{env_item}' (CRYSTAL_OP_ITEM).")
+        return get_credentials_from_op(env_item)
+    env_user, env_pass = os.environ.get('CRYSTAL_USERNAME'), os.environ.get('CRYSTAL_PASSWORD')
+    if env_user and env_pass:
+        print("Using credentials from CRYSTAL_USERNAME/CRYSTAL_PASSWORD.")
+        return env_user, env_pass
+
+    if args.username or args.password or env_user or env_pass:
+        print(f"{YELLOW}Warning: only one of username/password was provided; ignoring it.{RESET}")
+    return None, None
+
+def _xhr_headers(referer):
+    """Headers the site's own jQuery calls send. The API rejects requests without them."""
+    return {
+        'Referer': referer,
+        'Origin': BASE_URL,
+        'X-Requested-With': 'XMLHttpRequest',
+        'Accept': 'application/json, text/javascript, */*; q=0.01',
+    }
 
 def login(session, username, password):
-    """Log in to the parking site using the API."""
+    """Log in the way the site's login form does: POST login/pwd to /api/."""
     print(f"Logging in as {username}...")
-    
-    # Get the login page first to get cookies/CSRF if needed
     try:
-        session.get(LOGIN_URL)
-    except Exception as e:
-         print(f"Error fetching login page: {e}")
-
-    # Based on JS analysis: $.ajax({ url: '.../api/?login='+u+'&pwd='+p, type: 'GET', ... })
-    # Use params to handle special characters correctly
-    params = {
-        'login': username,
-        'pwd': password
-    }
-    
-    try:
-        # Set Referer to look legitimate and Add AJAX header
-        session.headers.update({
-            'X-Requested-With': 'XMLHttpRequest',
-            'Referer': LOGIN_URL,
-            'Sec-Fetch-Dest': 'empty',
-            'Sec-Fetch-Mode': 'cors',
-            'Sec-Fetch-Site': 'same-origin',
-            'Accept': 'application/json, text/javascript, */*; q=0.01'
-        })
-        print(f"DEBUG: calling Login API...")
-        response = session.get(API_URL, params=params)
-        response.raise_for_status()
-        
-        try:
-            data = response.json()
-        except ValueError:
-             print(f"{RED}Login API returned non-JSON: {response.text[:100]}{RESET}")
-             return False
-
-        if data.get('status') == 'ok':
-            print("Login successful (API confirmed).")
-            # The JS redirects to /cart, so we should too to "cement" the session cookies if any
-            session.get(CART_URL)
-            return True
-        else:
-             msg = data.get('msg', 'Unknown Error')
-             print(f"{RED}Login failed from API: {msg}{RESET}")
-             return False
-             
-    except Exception as e:
+        session.get(LOGIN_URL)  # picks up the PHPSESSID cookie
+        response = session.post(API_URL, data={'login': username, 'pwd': password},
+                                headers=_xhr_headers(LOGIN_URL))
+        data = response.json()
+    except ValueError:
+        print(f"{RED}Login API returned non-JSON (HTTP {response.status_code}): {response.text[:100]}{RESET}")
+        return False
+    except requests.RequestException as e:
         print(f"{RED}Error during login request: {e}{RESET}")
         return False
+
+    if data.get('status') == 'ok':
+        print(f"{GREEN}Login successful.{RESET}")
+        return True
+    print(f"{RED}Login failed: {data.get('msg') or data.get('status') or 'Unknown error'}{RESET}")
+    return False
+
+def cart_count(session):
+    """Number of items in the cart, per the site's own cart badge API (None if unknown)."""
+    try:
+        data = session.get(f"{API_URL}?cart-cnt=1", headers=_xhr_headers(CART_URL)).json()
+        return int(data.get('cnt', data.get('count', 0)))
+    except (requests.RequestException, ValueError, TypeError, AttributeError):
+        return None
 
 def check_availability(session, start_date, end_date, target_dates=None):
     """Check for availability between start_date and end_date.
@@ -298,7 +323,7 @@ def check_availability(session, start_date, end_date, target_dates=None):
             if event['id']: # Ensure valid event
                 if event.get('className') == 'fc-available':
                     print(f"{GREEN}FOUND AVAILABILITY for {event_date}: {event['title']}{RESET}")
-                    return event['id'], event_date, event.get('title', 'Parking')
+                    return event['id'], event_date, event.get('title', 'Parking'), event.get('amountDisplay', '')
                 else:
                     # Optional: Verify if we want to print every single unavailable date in the range
                     # It might be spammy for a whole week. Let's just print it.
@@ -306,107 +331,319 @@ def check_availability(session, start_date, end_date, target_dates=None):
     
     except Exception as e:
         print(f"Error fetching events: {e}")
-        return None, None, None
+        return None, None, None, None
 
-    return None, None, None
+    return None, None, None, None
 
 def add_to_cart(session, event_id):
-    """Add the event to the cart."""
+    """Add the event to the cart. Returns 'ok', 'captcha' or 'failed'."""
     print(f"Adding event {event_id} to cart...")
-    # URL: /api/?add2cart={id}&type={type}
-    params = {
-        'add2cart': event_id,
-        'type': 'car' # Assuming car for now
-    }
-    
-    # Critical: Must match AJAX headers or session might be dropped/ignored
-    headers = {
-        'X-Requested-With': 'XMLHttpRequest',
-        'Referer': BASE_URL,
-        'Accept': 'application/json, text/javascript, */*; q=0.01'
-    }
+    try:
+        response = session.get(API_URL, params={'add2cart': event_id, 'type': 'car'},
+                               headers=_xhr_headers(BASE_URL + '/'))
+        data = response.json()
+    except ValueError:
+        print(f"{RED}Add-to-cart returned non-JSON (HTTP {response.status_code}): {response.text[:200]}{RESET}")
+        return 'failed'
+    except requests.RequestException as e:
+        print(f"{RED}Error adding to cart: {e}{RESET}")
+        return 'failed'
 
+    status = data.get('status')
+    if status == 'ok':
+        print(f"{GREEN}Added to cart (cart now has {data.get('cnt', '?')} item(s)).{RESET}")
+        return 'ok'
+    if status == 'captcha':
+        # The site wants a human to solve a CAPTCHA. Don't try to get around it.
+        print(f"{YELLOW}The site asked for a CAPTCHA before adding to cart.{RESET}")
+        return 'captcha'
+    print(f"{RED}Add-to-cart failed: {data.get('msg') or status}{RESET}")
+    return 'failed'
+
+def price_label_is_paid(price_label):
+    """True when the calendar price plainly requires payment ("$10.00"), False when it
+    is free or could be free ("FREE", "FREE/$10.00"). Unknown (empty) counts as paid."""
+    label = (price_label or '').upper()
+    return 'FREE' not in label
+
+def read_cart(session):
+    """Return (total, extra_fields) from the cart page, or (None, None) if it can't be read.
+
+    total: sum of each cart row's data-amt (what the site's updateCartTotal() adds up).
+    extra_fields: {(cart_id, field): value} for any additional-info inputs the cart asks for.
+    """
+    try:
+        html = session.get(CART_URL).text
+    except requests.RequestException as e:
+        print(f"{RED}Could not load cart: {e}{RESET}")
+        return None, None
+    row_tags = re.findall(r'<[^>]*\bremove-pass\b[^>]*>', html)
+    amounts = []
+    for tag in row_tags:
+        match = re.search(r'data-amt="([^"]*)"', tag)
+        try:
+            amounts.append(float(match.group(1)))
+        except (AttributeError, ValueError):
+            print(f"{RED}A cart row has no readable price.{RESET}")
+            return None, None
+    if not amounts:
+        print(f"{RED}Cart has no items (or its layout changed).{RESET}")
+        return None, None
+    extra = {}
+    for tag in re.findall(r'<[^>]*\baddnlinfo\b[^>]*>', html):
+        cart_id = re.search(r'data-id="([^"]*)"', tag)
+        field = re.search(r'data-fld="([^"]*)"', tag)
+        value = re.search(r'value="([^"]*)"', tag)
+        if cart_id and field:
+            extra[(cart_id.group(1), field.group(1))] = value.group(1) if value else ''
+    return sum(amounts), extra
+
+def pick_vehicle(session, vehicle_id):
+    """Use --vehicle-id if given, else the account's only vehicle. Returns an id string or None."""
+    if vehicle_id:
+        return str(vehicle_id)
+    try:
+        vehicles = session.get(f"{API_URL}?vehicles=1", headers=_xhr_headers(CART_URL)).json().get('data') or []
+    except (requests.RequestException, ValueError, AttributeError):
+        vehicles = []
+    if len(vehicles) == 1:
+        vehicle = vehicles[0]
+        print(f"Using your only vehicle: {vehicle.get('year')} {vehicle.get('make')} {vehicle.get('model')} (ID {vehicle.get('id')})")
+        return str(vehicle.get('id'))
+    print(f"{YELLOW}Found {len(vehicles)} vehicles on the account; pass --vehicle-id to choose one.{RESET}")
+    return None
+
+def checkout_free(session, vehicle_id, debug=False):
+    """Check out a $0.00 cart the way the cart page's Checkout button does.
+
+    Only the zero-total endpoint is ever called; this script has no payment code.
+    Returns the confirmation URL on success, None otherwise. X-CM-Automation is sent
+    as '0'.
+    """
+    try:
+        start = session.get(f"{CART_URL}?start_tran=1", headers=_xhr_headers(CART_URL)).json()
+    except (requests.RequestException, ValueError) as e:
+        print(f"{RED}Could not start the checkout transaction: {e}{RESET}")
+        return None
+    if start.get('status') == 'failed':
+        print(f"{RED}Checkout start refused: {start.get('msg')}{RESET}")
+        return None
+
+    params = {'checkout': 'zero-total', 'plate': vehicle_id}
+    headers = {**_xhr_headers(CART_URL),
+               'X-CM-Checkout': start.get('freeTicket') or '',
+               'X-CM-Automation': '0'}
     try:
         response = session.get(API_URL, params=params, headers=headers)
-        response.raise_for_status()
-        
-        # Site behavior: If successful, it usually redirects or returns JSON. 
-        # Let's inspect.
-        if "cart" in response.url or "cart" in response.text.lower():
-             print("Successfully added to cart! (Likely)")
-             return True
-        else:
-             print("Response after add-to-cart:")
-             print(response.text[:200])
-             return True # Assume success if no error, user needs to verify
-    except Exception as e:
-        print(f"Error adding to cart: {e}")
-        return False
-
-def checkout(session, vehicle_id, debug=False):
-    """Complete the checkout process."""
-    if not vehicle_id:
-         print(f"{RED}Cannot checkout: No Vehicle ID provided.{RESET}")
-         return False
-
-    print(f"Attempting to checkout with Vehicle ID: {vehicle_id}...")
-    
-    # Based on analysis of cart_debug.html, the site uses an API call for zero-total checkouts
-    # (which applies if the user has a pass or it's a free reservation).
-    # URL: /api/?checkout=zero-total&plate={plate_id}
-    
-    checkout_url = f"{API_URL}?checkout=zero-total&plate={vehicle_id}"
-    
-    try:
-        # First, hit the cart page to ensure session/cookies are fresh
-        cart_resp = session.get(CART_URL)
-        if debug:
-            with open("debug_cart_pre_checkout.html", "w") as f:
-                f.write(cart_resp.text)
-            print(f"DEBUG: Saved pre-checkout cart to debug_cart_pre_checkout.html")
-        
-        print(f"Submitting zero-total checkout to {checkout_url}...")
-        
-        # Critical: AJAX headers
-        headers = {
-            'X-Requested-With': 'XMLHttpRequest',
-            'Referer': CART_URL,
-            'Accept': 'application/json, text/javascript, */*; q=0.01'
-        }
-        
-        response = session.get(checkout_url, headers=headers)
-        
         if debug:
             with open("debug_checkout_response.txt", "w") as f:
                 f.write(f"Status: {response.status_code}\nContent:\n{response.text}")
-            print(f"DEBUG: Saved checkout response to debug_checkout_response.txt")
-
-        response.raise_for_status()
-        
-        # Expected response: {"status": "ok", "willcomplete": "..."} or {"status": "error", "msg": "..."}
-        try:
-            data = response.json()
-            
-        except Exception:
-            print(f"{RED}Error parsing checkout response (Not JSON): {response.text[:200]}{RESET}")
-            return False
-            
-        if data.get('status') == 'ok':
-            complete_id = data.get('willcomplete', '')
-            conf_url = f"{BASE_URL}/purchases/?complete={complete_id}"
-            print(f"{GREEN}CHECKOUT SUCCESSFUL!{RESET}")
-            print(f"Confirmation URL: {conf_url}")
-            return True
-        else:
-            msg = data.get('msg', '(No error message returned)')
-            print(f"{RED}Auto-Checkout Failed. Reason: {msg}{RESET}")
-            print(f"{RED}Most likely cause: This reservation costs money ($10+) and cannot be auto-paid.{RESET}")
-            print(f"{GREEN}The item is SECURED in your cart. Go to {CART_URL} to pay immediately!{RESET}")
-            return False
-
-    except Exception as e:
+        data = response.json()
+    except ValueError:
+        print(f"{RED}Checkout returned non-JSON (HTTP {response.status_code}): {response.text[:200]}{RESET}")
+        return None
+    except requests.RequestException as e:
         print(f"{RED}Error submitting checkout: {e}{RESET}")
+        return None
+
+    if data.get('status') != 'ok':
+        print(f"{RED}Checkout refused (HTTP {response.status_code}): {data.get('msg') or data.get('status')}{RESET}")
+        return None
+    return f"{BASE_URL}/purchases/?complete={start.get('willcomplete', '')}"
+
+def try_free_checkout(session, found_date, price_label, vehicle_id, sound_enabled, debug=False):
+    """Check out automatically ONLY when every free-check passes. Returns True if booked.
+
+    Payment guard (any doubt -> stop and open the cart in the browser):
+      1. The calendar price must be free or possibly free ("FREE", "FREE/$10.00").
+      2. The cart, read right before checkout, must total exactly $0.00.
+      3. Only the zero-total endpoint is called; there is no payment code path.
+    """
+    if price_label_is_paid(price_label):
+        print(f"{YELLOW}PAYMENT GUARD: calendar price is '{price_label}'. Not checking out.{RESET}")
+        hand_off_checkout(found_date, sound_enabled)
         return False
+    total, extra = read_cart(session)
+    if total is None or total != 0:
+        shown = 'unreadable' if total is None else f"${total:.2f}"
+        print(f"{YELLOW}PAYMENT GUARD: cart total is {shown}, not exactly $0.00. Not checking out.{RESET}")
+        hand_off_checkout(found_date, sound_enabled)
+        return False
+    if extra:
+        print(f"{YELLOW}The cart asks for extra details ({', '.join(f for _, f in extra)}). Leaving checkout to you.{RESET}")
+        hand_off_checkout(found_date, sound_enabled)
+        return False
+    vehicle = pick_vehicle(session, vehicle_id)
+    if not vehicle:
+        hand_off_checkout(found_date, sound_enabled)
+        return False
+
+    print(f"Cart total is $0.00. Checking out with vehicle {vehicle}...")
+    confirmation = checkout_free(session, vehicle, debug)
+    if not confirmation:
+        hand_off_checkout(found_date, sound_enabled)
+        return False
+    print(f"{GREEN}RESERVATION COMPLETE for {found_date}!{RESET}\nConfirmation: {confirmation}")
+    alert('success', f"Checkout complete! Parking reserved for {found_date}", sound_enabled)
+    return True
+
+def open_in_browser(url):
+    """Open url in the user's default browser; always print it too, in case nothing opens."""
+    print(f"Opening in your browser: {url}")
+    try:
+        webbrowser.open(url)
+    except Exception:
+        pass
+
+def prepare_browser_login():
+    """Open the login page in the user's browser at startup.
+
+    The script's own login can't be shared with the browser, and the site always sends
+    you to /cart after logging in. Logging in now, while the script polls, means the
+    later handoffs (calendar or cart) open already signed in.
+    """
+    print(f"{YELLOW}Log in to the parking site in the browser window that just opened (once is enough). "
+          f"Later handoffs will then open already signed in.{RESET}")
+    # #signin makes the page open the Returning Users form directly (skips the Welcome screen).
+    open_in_browser(LOGIN_URL + '#signin')
+
+# --- Firefox session sharing ---------------------------------------------------
+# Firefox keeps the site's PHPSESSID (a session cookie) only in memory and in its
+# session-restore file, sessionstore-backups/recovery.jsonlz4 (rewritten every ~15s).
+# Reading it lets the script share the browser's login, so handoffs open signed in
+# and the script's polling keeps that login from idling out.
+FIREFOX_SESSION_HOST = 'parking.crystalmountainresort.com'
+
+def _firefox_roots():
+    home = os.path.expanduser('~')
+    roots = [os.path.join(home, '.mozilla', 'firefox'),
+             os.path.join(home, 'snap', 'firefox', 'common', '.mozilla', 'firefox'),
+             os.path.join(home, '.var', 'app', 'org.mozilla.firefox', '.mozilla', 'firefox'),
+             os.path.join(home, 'Library', 'Application Support', 'Firefox')]
+    if os.environ.get('APPDATA'):
+        roots.append(os.path.join(os.environ['APPDATA'], 'Mozilla', 'Firefox'))
+    return roots
+
+def find_firefox_profile():
+    """Return the profile Firefox launches by default (or CRYSTAL_FIREFOX_PROFILE), or None."""
+    override = os.environ.get('CRYSTAL_FIREFOX_PROFILE')
+    if override:
+        return override if os.path.isdir(override) else None
+    for root in _firefox_roots():
+        ini_path = os.path.join(root, 'profiles.ini')
+        if not os.path.exists(ini_path):
+            continue
+        ini = configparser.ConfigParser()
+        ini.read(ini_path)
+        # [Install...] Default= is the profile this Firefox install actually uses.
+        candidates = [ini[s].get('Default') for s in ini.sections() if s.startswith('Install')]
+        candidates += [ini[s].get('Path') for s in ini.sections()
+                       if s.startswith('Profile') and ini[s].get('Default') == '1']
+        for path in candidates:
+            if path:
+                full = path if os.path.isabs(path) else os.path.join(root, path)
+                if os.path.isdir(full):
+                    return full
+    return None
+
+def _lz4_block_decompress(src, size):
+    """Minimal LZ4 block decoder (Firefox's mozlz4 files are one LZ4 block)."""
+    dst, i = bytearray(), 0
+    while i < len(src):
+        token = src[i]; i += 1
+        literal_len = token >> 4
+        if literal_len == 15:
+            while True:
+                extra = src[i]; i += 1; literal_len += extra
+                if extra != 255:
+                    break
+        dst += src[i:i + literal_len]; i += literal_len
+        if i >= len(src):
+            break
+        offset = src[i] | (src[i + 1] << 8); i += 2
+        match_len = token & 15
+        if match_len == 15:
+            while True:
+                extra = src[i]; i += 1; match_len += extra
+                if extra != 255:
+                    break
+        match_len += 4
+        start = len(dst) - offset
+        for k in range(match_len):
+            dst.append(dst[start + k])
+    return bytes(dst[:size])
+
+def read_firefox_session_id(profile):
+    """Return (PHPSESSID or None, reason). Only this site's cookie is extracted."""
+    store = os.path.join(profile, 'sessionstore-backups', 'recovery.jsonlz4')
+    if not os.path.exists(store):
+        return None, "Firefox's session file wasn't found (is Firefox running?)"
+    try:
+        with open(store, 'rb') as f:
+            data = f.read()
+        if data[:8] != b'mozLz40\0':
+            return None, "Firefox's session file is in an unexpected format"
+        session = json.loads(_lz4_block_decompress(data[12:], int.from_bytes(data[8:12], 'little')))
+    except (OSError, ValueError, IndexError) as e:
+        return None, f"couldn't read Firefox's session file ({e.__class__.__name__})"
+    for cookie in session.get('cookies', []):
+        if cookie.get('host', '').lstrip('.') == FIREFOX_SESSION_HOST and cookie.get('name') == 'PHPSESSID':
+            return cookie.get('value'), 'ok'
+    return None, 'Firefox has no session cookie for the parking site (not signed in there?)'
+
+def session_logged_in(session):
+    """True when the site's vehicles API answers 'ok' (it answers 'Unknown' when logged out)."""
+    try:
+        data = session.get(f"{API_URL}?vehicles=1", headers=_xhr_headers(BASE_URL + '/my-vehicles/')).json()
+        return data.get('status') == 'ok'
+    except (requests.RequestException, ValueError, AttributeError):
+        return False
+
+def adopt_firefox_session(session):
+    """Point the script's session at Firefox's login if it's logged in. Returns (ok, reason)."""
+    profile = find_firefox_profile()
+    if not profile:
+        return False, 'no Firefox profile found (set CRYSTAL_FIREFOX_PROFILE to its folder)'
+    session_id, reason = read_firefox_session_id(profile)
+    if not session_id:
+        return False, reason
+    trial = requests.Session()
+    trial.headers.update(session.headers)
+    trial.cookies.set('PHPSESSID', session_id, domain=FIREFOX_SESSION_HOST)
+    if not session_logged_in(trial):
+        return False, "Firefox's parking-site session isn't logged in (signed out or expired)"
+    session.cookies.clear()
+    session.cookies.set('PHPSESSID', session_id, domain=FIREFOX_SESSION_HOST)
+    return True, 'ok'
+
+def firefox_login_banner(detected, reason=''):
+    """Loud, unmistakable status line for the Firefox login."""
+    line = '!' * 70
+    if detected:
+        print(f"\n{GREEN}{'=' * 70}\nFIREFOX LOGIN DETECTED - sharing your browser's session.\n"
+              f"Handoffs will open in Firefox already signed in.\n{'=' * 70}{RESET}\n")
+    else:
+        print(f"\n{RED}{line}\nFIREFOX LOGIN NOT DETECTED: {reason}\n"
+              f"Sign in at {LOGIN_URL}#signin in Firefox. The script keeps checking and\n"
+              f"switches to your Firefox login as soon as it appears.\n{line}{RESET}\n")
+
+def hand_off_add_to_cart(found_date, sound_enabled):
+    """The site wants a CAPTCHA: alert the user and open the calendar so they can grab the spot."""
+    alert('action', f"Parking for {found_date} is open but needs a CAPTCHA. Add it to your cart at {BASE_URL}/",
+          sound_enabled)
+    open_in_browser(BASE_URL + '/')
+
+def hand_off_checkout(found_date, sound_enabled):
+    """Open the cart in the user's browser so they can finish checkout.
+
+    The site's checkout sends an X-CM-Automation header so it can detect automated
+    checkouts, and paid spots go through Square's card form. Checkout is left to a person.
+    """
+    message = f"Parking for {found_date} is in your cart. Complete checkout at {CART_URL}"
+    alert('action', message, sound_enabled)
+    print(f"{YELLOW}Sign in as the same account in your browser if prompted, select your "
+          f"vehicle, and check out. Cart holds expire after about 10 minutes.{RESET}")
+    open_in_browser(CART_URL)
 
 def main():
     epilog_text = """
@@ -421,13 +658,17 @@ Usage Modes:
        Loops until a spot is found, then ADDS TO CART and STOPS. 
        REQUIRES authentication.
        
-       python3 crystal_parking_reservation.py --username "me" --password "pw" --vehicle-id 123 --loop --loop-until-found
+       python3 crystal_parking_reservation.py --op-item "crystal parking" --loop --loop-until-found
 
     3. Auto-Checkout Mode (--auto-checkout):
-       Loops, adds to cart, and attempts to CHECKOUT.
-       REQUIRES authentication and --vehicle-id.
-       
-       python3 crystal_parking_reservation.py --op-item "crystal" --vehicle-id 123 --loop --loop-until-found --auto-checkout
+       Adds to cart, then checks out automatically ONLY for free ($0.00) spots.
+       Payment guard: if the calendar price is paid, or the cart total is not
+       exactly $0.00 (or can't be read), it ALWAYS stops and opens /cart/ in your
+       browser. The script has no payment code. It identifies itself to the site
+       as automated (X-CM-Automation: 0), so the site may refuse; you get the
+       handoff then too.
+
+       python3 crystal_parking_reservation.py --op-item "crystal parking" --loop --auto-checkout
 
 Date Selection Examples:
     # A. Single specific date
@@ -449,24 +690,34 @@ Sound Alerts (macOS, Windows, Linux):
         formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("--date", help="Date specific (YYYY-MM-DD), list (YYYY-MM-DD,YYYY-MM-DD), or range (YYYY-MM-DD-YYYY-MM-DD). Must be within next 7 days.")
-    parser.add_argument("--op-item", help="Name of the 1Password item containing credentials")
-    parser.add_argument("--username", help="Direct username input")
-    parser.add_argument("--password", help="Direct password input")
-    parser.add_argument("--vehicle-id", help="Vehicle ID for checkout. INSPECT WEBSITE TO FIND: Go to /my-vehicles/ -> Right Click 'Edit' -> Inspect -> Look for ID. (e.g. 1234)")
+    parser.add_argument("--op-item", help="Name of the 1Password item containing credentials (or set CRYSTAL_OP_ITEM)")
+    parser.add_argument("--username", help="Direct username input (or set CRYSTAL_USERNAME)")
+    parser.add_argument("--password", help="Direct password input; visible in ps/shell history, prefer CRYSTAL_PASSWORD")
+    parser.add_argument("--vehicle-id", help="Vehicle ID for --auto-checkout (default: your only vehicle)")
     parser.add_argument("--loop", action="store_true", help="Loop continuously (Monitor Mode)")
     parser.add_argument("--loop-until-found", action="store_true", help="Stop looping once a spot is secured (Add to Cart)")
-    parser.add_argument("--auto-checkout", action="store_true", help="[EXPERIMENTAL] Attempt to auto-checkout (Free spots only)")
+    parser.add_argument("--auto-checkout", action="store_true", help="Check out automatically ONLY for $0.00 spots; paid spots always open in your browser (implies --loop-until-found)")
     parser.add_argument("--interval", type=int, default=60, help="Seconds between checks (Default: 60)")
     parser.add_argument("--debug", action="store_true", help="Save debug HTML/Responses to file on failure")
     parser.add_argument("--sound", action=argparse.BooleanOptionalAction, default=True,
                         help="Desktop notification, sound and speech alerts (default: on; disable with --no-sound)")
     parser.add_argument("--test-sound", action="store_true", help="Play every alert once and exit")
+    parser.add_argument("--firefox-session", action=argparse.BooleanOptionalAction, default=True,
+                        help="With --loop-until-found/--auto-checkout, share your logged-in Firefox session "
+                             "(default: on; disable with --no-firefox-session)")
+    parser.add_argument("--browser-login", action=argparse.BooleanOptionalAction, default=True,
+                        help="With --loop-until-found/--auto-checkout, open the login page in your browser at startup "
+                             "so later handoffs open signed in (default: on; disable with --no-browser-login)")
 
     args = parser.parse_args()
 
     if args.test_sound:
         test_sound()
         sys.exit(0)
+
+    if args.auto_checkout:
+        print("Auto-checkout: ON for $0.00 spots only. Paid spots always stop and open in your browser.")
+        args.loop_until_found = True
 
     print(f"Sound alerts: {'ON' if args.sound else 'OFF'} (platform: {_platform()})")
 
@@ -558,20 +809,24 @@ Sound Alerts (macOS, Windows, Linux):
     })
 
     # --- Authentication ---
-    strict_mode = args.loop_until_found or args.auto_checkout
+    strict_mode = args.loop_until_found
     
-    username, password = None, None
-    if args.op_item:
-        username, password = get_credentials_from_op(args.op_item)
-    elif args.username and args.password:
-        username = args.username
-        password = args.password
-    elif strict_mode:
-        # Only strict mode REQUIRES credentials upfront, 
-        # but we also allow fallback to cookies below, so don't exit yet.
-        pass
-
     session_valid = False
+    using_firefox = False
+
+    # 0. Share the logged-in Firefox session, so handoffs open signed in.
+    if strict_mode and args.firefox_session:
+        using_firefox, reason = adopt_firefox_session(session)
+        firefox_login_banner(using_firefox, reason)
+        if using_firefox:
+            session_valid = True
+        elif args.browser_login:
+            prepare_browser_login()
+    elif strict_mode and args.browser_login:
+        prepare_browser_login()
+
+    # No credentials is fine here: the saved-cookie / PHPSESSID fallback below still applies.
+    username, password = (None, None) if session_valid else resolve_credentials(args)
     
     # 1. Try Login if creds provided
     if username and password:
@@ -579,7 +834,7 @@ Sound Alerts (macOS, Windows, Linux):
             session_valid = True
     
     # 2. If not logged in, try loading cookies
-    if not session_valid:
+    if not session_valid and not (strict_mode and args.firefox_session):
         if username and password:
             print(f"{RED}Login failed. Checking for saved session cookies...{RESET}")
         
@@ -605,9 +860,13 @@ Sound Alerts (macOS, Windows, Linux):
                 print(f"Error loading cookies: {e}")
 
     # 3. If still not valid and strict mode is on, force user intervention
+    #    (unless we're waiting for a Firefox login, which the loop below picks up).
     if not session_valid:
-        if strict_mode:
-            print(f"{RED}Authentication required for --loop-until-found / --auto-checkout.{RESET}")
+        if strict_mode and args.firefox_session:
+            print(f"{YELLOW}No script login either. Polling continues; it will use your Firefox "
+                  f"login as soon as you sign in.{RESET}")
+        elif strict_mode:
+            print(f"{RED}Authentication required for --loop-until-found.{RESET}")
             print(f"{RED}No valid session found.{RESET}")
             print(f"{GREEN}To continue, please paste your 'PHPSESSID' cookie value from your browser.{RESET}")
             print("1. Login to https://parking.crystalmountainresort.com/ in Chrome/Edge/Firefox.")
@@ -646,36 +905,46 @@ Sound Alerts (macOS, Windows, Linux):
     check_count = 0
     while True:
         check_count += 1
+        if strict_mode and args.firefox_session:
+            if not using_firefox:
+                adopted, _ = adopt_firefox_session(session)
+                if adopted:
+                    using_firefox = session_valid = True
+                    firefox_login_banner(True)
+            elif check_count % 15 == 0 and not session_logged_in(session):
+                using_firefox = False
+                firefox_login_banner(False, "Firefox's login was lost (signed out or expired)")
+                adopted, reason = adopt_firefox_session(session)
+                if adopted:
+                    using_firefox = True
+                    firefox_login_banner(True)
         print(f"\n[Check #{check_count}] Checking availability for {start_date} to {end_date} at {datetime.now().strftime('%H:%M:%S')}...")
-        event_id, found_date, event_title = check_availability(session, start_date, end_date, target_dates)
+        event_id, found_date, event_title, price_label = check_availability(session, start_date, end_date, target_dates)
         
         if event_id:
             print(f"{GREEN}Availability Found!{RESET}")
             alert('found', f"Parking found! Spot available for {found_date} ({event_title})", args.sound)
             
             # Action Logic
-            if args.loop_until_found or args.auto_checkout:
-                success = add_to_cart(session, event_id)
-                if success:
-                    print("\n!!! ITEM ADDED TO CART !!!")
-                    print(f"Secured spot for date: {found_date}")
-                    
-                    if args.auto_checkout and args.vehicle_id:
-                        if checkout(session, args.vehicle_id, args.debug):
-                            print(f"{GREEN}FULL RESERVATION COMPLETE!{RESET}")
-                            alert('success', f"Checkout complete! Parking reserved for {found_date}", args.sound)
-                            break # Stop on success
-                        print(f"{RED}Auto-checkout failed. Finish manually at {CART_URL}{RESET}")
-                    elif args.auto_checkout:
-                        print(f"{RED}Cannot auto-checkout without --vehicle-id.{RESET}")
-
-                    # The spot is in the cart but not checked out: the user has ~10 minutes.
-                    alert('action', f"Parking for {found_date} is in your cart. Complete checkout at {CART_URL}", args.sound)
-                    
-                    # If we just wanted to secure it (loop-until-found), breaks here
-                    if args.loop_until_found:
-                         print(f"{GREEN}Spot secured. Stopping loop as requested.{RESET}")
-                         break
+            if args.loop_until_found and not session_valid:
+                print(f"{RED}Not logged in (no Firefox or script login), so the script can't add it to your cart.{RESET}")
+                hand_off_add_to_cart(found_date, args.sound)
+                sys.exit(3)
+            if args.loop_until_found:
+                result = add_to_cart(session, event_id)
+                if result == 'ok':
+                    print(f"\n!!! ITEM ADDED TO CART !!!\nHeld spot for date: {found_date}")
+                    if args.auto_checkout and try_free_checkout(session, found_date, price_label,
+                                                                args.vehicle_id, args.sound, args.debug):
+                        break
+                    if not args.auto_checkout:
+                        hand_off_checkout(found_date, args.sound)
+                    print(f"{GREEN}Spot held. Stopping loop; finish checkout in your browser.{RESET}")
+                    break
+                if result == 'captcha':
+                    hand_off_add_to_cart(found_date, args.sound)
+                    sys.exit(3)
+                # 'failed' (e.g. it sold out between the check and the add): keep looping.
             else:
                  # Monitor Mode
                  print(f"Monitor Mode: Spot found but not taking action. Use --loop-until-found to secure it.")
