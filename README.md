@@ -110,7 +110,28 @@ After a successful add to cart the script disarms itself, so it won't book twice
 - **You get signed out overnight**: the availability checks don't need a login, so the panel keeps looking healthy. Check that you're still signed in before relying on it.
 - **Changing the check interval**: edit `POLL_SECONDS` near the top of the script. Please don't go below 30.
 
-### 3. `crystal_parking_browser.py` (Experimental)
+### 3. `stevens_pass_parking.user.js` (Tampermonkey, Stevens Pass — experimental)
+A userscript for Stevens Pass's **Inflow Parking** reservation portal (`https://reserve.inflowparking.com/qr/parkstevenspass/welcome`, linked from `parkstevenspass.com`).
+
+#### How Stevens Pass Parking Works
+- **Peak weekends & holidays**: Reservations are required before 10:00 AM (free and first-come after 10:00 AM and on non-peak weekdays).
+- **Reservation types**: Free carpool (4+ people or 1 adult + 2 kids 12 & under), weekly Tuesday free general releases (noon & 7:00 PM PT), and paid advance reservations (~$20). Canceled spots return to inventory up until 7:00 AM the morning of the visit.
+- **Platform**: `reserve.inflowparking.com` (React SPA backed by `reserve.prod.inflowservice.com`, AWS Cognito login, and Stripe checkout).
+
+#### Features
+- **Watches** your dates via Inflow's `/calendar-availability` and `/calendar-rates` endpoints every 30 seconds, automatically refreshing your browser's Cognito ID token so overnight watching doesn't expire after 1 hour.
+- **Filters by spot type** (`Free general only`, `Free carpool`, `Any free ($0.00)`, or `Any available (incl. paid)`) plus an optional rate-name filter so you don't accidentally grab a carpool-only or paid spot you didn't want.
+- **Holds & attaches your vehicle**: Calls `/select-rate` to place a timed hold and `/plate` with your chosen saved vehicle plate.
+- **Completes $0.00 spots or hands off**: If the cart totals `$0.00`, needs no card/no-show authorization, and **Check out $0.00 spots for me** is on, it navigates to Inflow's `/checkout` route so the site completes the free reservation. Paid spots or spots requiring a card always stop at `/cart/` with an alert so you finish payment in Stripe.
+
+#### Use
+1. Install `stevens_pass_parking.user.js` in Tampermonkey.
+2. Open https://reserve.inflowparking.com/qr/parkstevenspass/welcome and sign in to your Park Stevens Pass account.
+3. In the **Stevens Pass Parking Helper** panel (bottom right), add your dates, pick your **Vehicle** and **Spot type**, and click **Arm**.
+
+---
+
+### 4. `crystal_parking_browser.py` (Experimental)
 A browser-based automation tool using Playwright. 
 
 > **🚧 UNDER CONSTRUCTION 🚧**
