@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Crystal Mountain Parking Helper
 // @namespace    https://parking.crystalmountainresort.com/
-// @version      0.2.0
+// @version      0.3.0
 // @description  Watches for a parking spot on your dates, adds it to your cart, selects your vehicle and checks out $0.00 spots.
 // @match        https://parking.crystalmountainresort.com/*
 // @run-at       document-idle
@@ -24,7 +24,6 @@
   'use strict';
 
   const POLL_SECONDS = 30;          // don't go lower; be kind to the site
-  const VEHICLE_ID = '';            // optional; blank = your only vehicle
   const STORE_KEY = 'cmParkingHelper';
   const BASE = 'https://parking.crystalmountainresort.com';
 
@@ -81,6 +80,8 @@
       '<button id="cmphAdd" class="btn btn-sm btn-outline-primary">Add</button></div>' +
       '<label style="margin-top:4px;width:100%">Dates to watch<input id="cmphDates" style="width:100%" ' +
       'placeholder="2026-12-19,2026-12-20"></label>' +
+      '<label style="margin-top:4px;width:100%">Vehicle<select id="cmphVehicle" style="width:100%">' +
+      '<option value="">Loading your vehicles...</option></select></label>' +
       '<label style="display:block;margin-top:4px"><input type="checkbox" id="cmphAuto"> Check out $0.00 spots for me</label>' +
       '<button id="cmphArm" class="btn btn-sm mt-1 w-100"></button>' +
       '<div id="cmphStatus" style="margin-top:6px;color:#333"></div></div>');
@@ -95,6 +96,7 @@
       panel.find('#cmphDates').val(Array.from(new Set(dates)).join(','));
       save({ dates: panel.find('#cmphDates').val() });
     });
+    loadVehicles(panel.find('#cmphVehicle'));
     panel.find('#cmphAuto').prop('checked', state.autoCheckout !== false)
       .on('change', function () { save({ autoCheckout: this.checked }); });
     const armBtn = panel.find('#cmphArm');
@@ -120,6 +122,32 @@
       setStatus(next.armed ? 'Armed.' : 'Disarmed.');
       if (next.armed) poll();
     });
+  }
+
+  // Fill the panel's vehicle list from the logged-in account (the site's own vehicles API).
+  async function loadVehicles(select) {
+    select.on('change', function () {
+      save({ vehicleId: this.value, vehicleName: $(this).find('option:selected').text() });
+    });
+    let vehicles = [];
+    try {
+      const data = await $.getJSON(BASE + '/api/?vehicles=1');
+      if (data.status !== 'ok') throw new Error('not logged in');
+      vehicles = data.data || [];
+    } catch (e) {
+      select.html('<option value="">Log in to load your vehicles</option>');
+      return;
+    }
+    if (!vehicles.length) {
+      select.html('<option value="">No vehicles on this account</option>');
+      return;
+    }
+    select.empty();
+    vehicles.forEach(v => select.append($('<option>').val(String(v.id))
+      .text([v.plate, v.year, v.make, v.model].filter(Boolean).join(' '))));
+    const saved = load().vehicleId;
+    const pick = vehicles.some(v => String(v.id) === saved) ? saved : String(vehicles[0].id);
+    select.val(pick).trigger('change');
   }
 
   // --- Helpers -----------------------------------------------------------------
@@ -233,27 +261,26 @@
       setTimeout(() => { location.href = BASE + '/'; }, 5000);
       return;
     }
+    // The site drops the vehicle picker and Checkout button when the item has gone out of stock.
+    if (/out of stock/i.test($('#passes').text())) {
+      save({ pending: null });
+      setStatus(date + ' went out of stock before checkout. Back to watching in 5s.');
+      setTimeout(() => { location.href = BASE + '/'; }, 5000);
+      return;
+    }
     save({ pending: null, armed: false });  // got one; stop watching
 
+    const vehicleId = state.vehicleId;
     const plate = await waitFor(() => $('#plate')[0], 5000);
-    let chosen = null;
-    if (plate) {
-      const vehicles = $(plate).find('option').filter(function () {
-        return this.value && this.value !== '0' && this.value !== '-2';
-      });
-      chosen = VEHICLE_ID ? vehicles.filter(function () { return this.value === VEHICLE_ID; })
-        : (vehicles.length === 1 ? vehicles : null);
-      if (chosen && chosen.length) {
-        $(plate).val(chosen.val()).trigger('change');
-      } else {
-        chosen = null;
-      }
+    if (plate && vehicleId && $(plate).find('option').filter(function () { return this.value === vehicleId; }).length) {
+      $(plate).val(vehicleId).trigger('change');
     }
-    const vehicleNote = chosen ? 'Vehicle selected: ' + chosen.text().trim() + '.' : 'Select your vehicle.';
+    const vehicleNote = vehicleId ? 'Vehicle: ' + (state.vehicleName || vehicleId) + '.'
+      : 'Pick a vehicle in the helper panel.';
 
-    if (chosen && state.autoCheckout !== false) {
+    if (vehicleId && state.autoCheckout !== false) {
       setStatus(date + ' is in your cart. ' + vehicleNote + ' Checking out...');
-      const result = await checkoutFree($(plate).val());
+      const result = await checkoutFree(vehicleId);
       if (result.ok) {
         notify('Parking reserved for ' + date, 'Checkout complete.');
         location.href = result.confirmation;

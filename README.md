@@ -79,11 +79,11 @@ A userscript that runs entirely in your own logged-in browser. It watches for a 
 
 #### Use
 1. Log in at https://parking.crystalmountainresort.com/ and stay on the calendar page.
-2. In the **Parking helper** panel (bottom right), pick a date and click **Add** (repeat for more dates), or type them as `2026-12-19,2026-12-20`. Leave **Check out $0.00 spots for me** on to auto-checkout, then click **Arm**. Allow notifications when asked.
+2. In the **Parking helper** panel (bottom right), pick a date and click **Add** (repeat for more dates), or type them as `2026-12-19,2026-12-20`. Pick your **Vehicle**. Leave **Check out $0.00 spots for me** on to auto-checkout, then click **Arm**. Allow notifications when asked.
 3. Leave the tab open. When a spot opens, it beeps, adds the spot to your cart, selects your vehicle and checks out.
 4. If it alerts you instead, click **Checkout** yourself. Cart holds expire after about 10 minutes.
 
-It checks every 30 seconds (`POLL_SECONDS`). If you have more than one vehicle, set `VEHICLE_ID` at the top of the script.
+It checks every 30 seconds (`POLL_SECONDS`). The **Vehicle** list in the panel loads from your account (log in first); pick the one you're driving. If the spot goes out of stock before checkout, the script goes back to watching.
 
 ### 3. `crystal_parking_browser.py` (Experimental)
 A browser-based automation tool using Playwright. 
