@@ -35,7 +35,8 @@ Usage Modes:
        Payment guard: if the calendar price is paid, or the cart total is not
        exactly $0.00 (or can't be read), it ALWAYS stops and opens /cart/ in your
        browser. The script has no payment code. It identifies itself to the site
-       as automated (X-CM-Automation: 0)
+       as automated (X-CM-Automation: 1), so the site may refuse;
+       you get the browser handoff then too.
 
        python3 crystal_parking_reservation.py --op-item "crystal parking" --loop --auto-checkout
 
@@ -418,7 +419,7 @@ def checkout_free(session, vehicle_id, debug=False):
 
     Only the zero-total endpoint is ever called; this script has no payment code.
     Returns the confirmation URL on success, None otherwise. X-CM-Automation is sent
-    as '0'.
+    as '1', the value the site's own page sends for automated (webdriver) browsers.
     """
     try:
         start = session.get(f"{CART_URL}?start_tran=1", headers=_xhr_headers(CART_URL)).json()
@@ -432,7 +433,7 @@ def checkout_free(session, vehicle_id, debug=False):
     params = {'checkout': 'zero-total', 'plate': vehicle_id}
     headers = {**_xhr_headers(CART_URL),
                'X-CM-Checkout': start.get('freeTicket') or '',
-               'X-CM-Automation': '0'}
+               'X-CM-Automation': '1'}
     try:
         response = session.get(API_URL, params=params, headers=headers)
         if debug:
@@ -665,7 +666,7 @@ Usage Modes:
        Payment guard: if the calendar price is paid, or the cart total is not
        exactly $0.00 (or can't be read), it ALWAYS stops and opens /cart/ in your
        browser. The script has no payment code. It identifies itself to the site
-       as automated (X-CM-Automation: 0), so the site may refuse; you get the
+       as automated (X-CM-Automation: 1), so the site may refuse; you get the
        handoff then too.
 
        python3 crystal_parking_reservation.py --op-item "crystal parking" --loop --auto-checkout
