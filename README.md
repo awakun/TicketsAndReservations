@@ -70,7 +70,22 @@ Anything that's missing is skipped, and sound falls back to the terminal bell.
 
 ---
 
-### 2. `crystal_parking_browser.py` (Experimental)
+### 2. `crystal_parking.user.js` (Tampermonkey, experimental)
+A userscript that runs entirely in your own logged-in browser. It watches for a spot on your dates, adds it to your cart through the site's own calendar buttons (your browser solves the site's CAPTCHA as normal), selects your vehicle on the cart page and, for $0.00 carts, checks out. The checkout identifies itself as automated (`X-CM-Automation: 1`), so the site may refuse it; if it does, or the cart isn't free, the script highlights **Checkout** and alerts you to click it. Paid spots always go to you.
+
+#### Install
+1. Install the [Tampermonkey](https://www.tampermonkey.net/) extension.
+2. Tampermonkey dashboard → **Utilities** → **Import from file** (or **Create a new script** and paste) → `crystal_parking.user.js`.
+
+#### Use
+1. Log in at https://parking.crystalmountainresort.com/ and stay on the calendar page.
+2. In the **Parking helper** panel (bottom right), pick a date and click **Add** (repeat for more dates), or type them as `2026-12-19,2026-12-20`. Leave **Check out $0.00 spots for me** on to auto-checkout, then click **Arm**. Allow notifications when asked.
+3. Leave the tab open. When a spot opens, it beeps, adds the spot to your cart, selects your vehicle and checks out.
+4. If it alerts you instead, click **Checkout** yourself. Cart holds expire after about 10 minutes.
+
+It checks every 30 seconds (`POLL_SECONDS`). If you have more than one vehicle, set `VEHICLE_ID` at the top of the script.
+
+### 3. `crystal_parking_browser.py` (Experimental)
 A browser-based automation tool using Playwright. 
 
 > **🚧 UNDER CONSTRUCTION 🚧**
